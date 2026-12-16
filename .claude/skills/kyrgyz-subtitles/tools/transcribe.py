@@ -1,20 +1,23 @@
 #!/usr/bin/env python3
 """Кыргызская речь -> слова с таймингами -> исправление -> SRT (стиль «Эталон»).
 
-Модель по умолчанию — Meta MMS (facebook/mms-1b-all, адаптер "kir"): поддерживает
-кыргызский и даёт тайминги по словам. Можно подставить любую дообученную
-на кыргызском модель Whisper / wav2vec2 с Hugging Face через --model.
-(Обычный Whisper от OpenAI кыргызский язык не поддерживает.)
+Движки распознавания (--engine):
+  whisper  (по умолчанию) nineninesix/kyrgyz-whisper-medium — Whisper, дообученный на кыргызском,
+           Apache-2.0 (можно для коммерции). Другие: the-cramer-project/AkylAI-STT-small (Apache-2.0)
+           или ваша дообученная модель (finetune.py) через --model.
+  gigaam   GigaAM-Multilingual MLX — быстро и офлайн на Mac с Apple Silicon (MIT),
+           ставится: uv tool install gigaam-multilingual-mlx
+  mms      facebook/mms-1b-all, адаптер kir (CC-BY-NC — только некоммерческие проекты)
+Обычный Whisper от OpenAI кыргызский не поддерживает (ошибается в 67–95% слов).
 
-Установка (один раз, на компьютере с монтажом):
-  pip install torch transformers accelerate
-  # и ffmpeg: macOS — brew install ffmpeg, Windows — winget install ffmpeg
+Установка:  pip install torch transformers accelerate  + ffmpeg (brew install ffmpeg)
 
 Примеры:
-  python3 transcribe.py ролик.mp4                     # -> ролик.srt + ролик.words.json
-  python3 transcribe.py ролик.mp4 --chars 22 --lines 2
-  python3 transcribe.py ролик.mp4 --model <hf-модель-whisper-kyrgyz>
-  python3 transcribe.py --from-words ролик.words.json  # пересобрать SRT после правки слов
+  python3 transcribe.py ролик.mp4                       # -> ролик.srt, ролик.asr.srt, ролик.words.json
+  python3 transcribe.py ролик.mp4 --engine gigaam
+  python3 transcribe.py ролик.mp4 --model путь/к/своей/модели
+  python3 transcribe.py --from-words ролик.words.json   # пересобрать SRT после правки слов
+После правки титров: python3 learn.py compare ролик.asr.srt ролик_final.srt — навык выучит ошибки.
 """
 from __future__ import annotations
 
@@ -43,31 +46,89 @@ def extract_audio(src: Path) -> Path:
 
 
 # ---------------------------------------------------------------- ASR
-def run_asr(wav: Path, model: str, device: str | None) -> list:
+DEFAULT_MODELS = {
+    "whisper": "nineninesix/kyrgyz-whisper-medium",
+    "mms": "facebook/mms-1b-all",
+}
+
+
+def _words_from_chunks(chunks) -> list:
+    words = []
+    for ch in chunks:
+        t0, t1 = ch["timestamp"]
+        text = ch["text"].strip()
+        if not text or t0 is None:
+            continue
+        if t1 is None:
+            t1 = t0 + 0.4
+        words.append({"word": text, "start": round(float(t0), 3), "end": round(float(t1), 3)})
+    return words
+
+
+def run_hf(wav: Path, engine: str, model: str, device: str | None) -> list:
     import torch
     from transformers import pipeline
 
     dev = device or ("cuda" if torch.cuda.is_available() else
                      "mps" if getattr(torch.backends, "mps", None) and torch.backends.mps.is_available() else "cpu")
     kwargs = {}
-    if "mms" in model.lower():
+    if engine == "mms":
         kwargs["model_kwargs"] = {"target_lang": "kir", "ignore_mismatched_sizes": True}
     asr = pipeline("automatic-speech-recognition", model=model, device=dev, **kwargs)
-    if "mms" in model.lower():
-        # адаптер языка
+    if engine == "mms":
         asr.tokenizer.set_target_lang("kir")
         asr.model.load_adapter("kir")
-    res = asr(str(wav), chunk_length_s=20, stride_length_s=(4, 2), return_timestamps="word")
-    words = []
-    for ch in res.get("chunks", []):
-        t0, t1 = ch["timestamp"]
-        text = ch["text"].strip()
-        if not text:
-            continue
-        if t1 is None:
-            t1 = t0 + 0.4
-        words.append({"word": text, "start": round(float(t0), 3), "end": round(float(t1), 3)})
-    return words
+        res = asr(str(wav), chunk_length_s=20, stride_length_s=(4, 2), return_timestamps="word")
+    else:
+        res = asr(str(wav), chunk_length_s=30, batch_size=4, return_timestamps="word",
+                  generate_kwargs={"task": "transcribe"})
+    return _words_from_chunks(res.get("chunks", []))
+
+
+def _find_words(obj):
+    """Ищет в JSON список слов вида {text|word, start, end}."""
+    if isinstance(obj, list) and obj and isinstance(obj[0], dict) and "start" in obj[0] \
+            and ("text" in obj[0] or "word" in obj[0]):
+        return obj
+    if isinstance(obj, dict):
+        for k in ("words", "segments", "chunks"):
+            if k in obj:
+                r = _find_words(obj[k])
+                if r:
+                    return r
+        for v in obj.values():
+            r = _find_words(v)
+            if r:
+                return r
+    if isinstance(obj, list):
+        out = []
+        for v in obj:
+            r = _find_words(v)
+            if r:
+                out.extend(r)
+        return out or None
+    return None
+
+
+def run_gigaam(wav: Path, variant: str | None) -> list:
+    exe = shutil.which("gigaam-stt")
+    if not exe:
+        sys.exit("Не найден gigaam-stt. Установка (Mac M1+): brew install uv && uv tool install gigaam-multilingual-mlx")
+    out = wav.with_suffix(".json")
+    cmd = [exe, str(wav), "--format", "json", "--output", str(out)]
+    if variant:
+        cmd += ["--variant", variant]
+    subprocess.run(cmd, check=True)
+    items = _find_words(json.loads(out.read_text(encoding="utf8"))) or []
+    return [{"word": str(w.get("text", w.get("word", ""))).strip(),
+             "start": round(float(w["start"]), 3), "end": round(float(w["end"]), 3)}
+            for w in items if str(w.get("text", w.get("word", ""))).strip()]
+
+
+def run_asr(wav: Path, engine: str, model: str | None, device: str | None) -> list:
+    if engine == "gigaam":
+        return run_gigaam(wav, model)
+    return run_hf(wav, engine, model or DEFAULT_MODELS[engine], device)
 
 
 # ---------------------------------------------------------------- исправление
@@ -146,7 +207,8 @@ def main() -> None:
     p = argparse.ArgumentParser(description="Кыргызская речь -> SRT")
     p.add_argument("media", nargs="?", help="видео/аудио")
     p.add_argument("--from-words", help="готовый .words.json (без распознавания)")
-    p.add_argument("--model", default="facebook/mms-1b-all")
+    p.add_argument("--engine", choices=["whisper", "gigaam", "mms"], default="whisper")
+    p.add_argument("--model", help="модель Hugging Face или папка (для gigaam — вариант int8/int6/int4)")
     p.add_argument("--device", help="cpu / cuda / mps")
     p.add_argument("--chars", type=int, default=22, help="символов в строке (Эталон: 22)")
     p.add_argument("--lines", type=int, default=2)
@@ -165,8 +227,11 @@ def main() -> None:
         base = src.with_suffix("")
         print("1/3 Извлекаю звук…", file=sys.stderr)
         wav = extract_audio(src)
-        print(f"2/3 Распознаю речь ({a.model})…", file=sys.stderr)
-        words = run_asr(wav, a.model, a.device)
+        print(f"2/3 Распознаю речь ({a.engine} {a.model or DEFAULT_MODELS.get(a.engine, '')})…", file=sys.stderr)
+        words = run_asr(wav, a.engine, a.model, a.device)
+        # «сырой» результат модели — для обучения: learn.py compare ролик.asr.srt ролик_final.srt
+        raw = group([dict(w) for w in words], a.chars, a.lines, a.max_dur, a.gap)
+        base.with_suffix(".asr.srt").write_text(to_srt(raw), encoding="utf8")
     else:
         p.error("укажите видео или --from-words")
 

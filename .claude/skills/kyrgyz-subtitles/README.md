@@ -8,7 +8,7 @@
   Чтобы он работал во всех проектах, скопируйте папку в `~/.claude/skills/kyrgyz-subtitles`.
 - **Проверка текста** (`tools/ky_text.py`): нужен только Python 3.8+.
 - **Распознавание речи** (`tools/transcribe.py`): `pip install torch transformers accelerate` и ffmpeg.
-  При первом запуске модель MMS (~4 ГБ) скачивается с Hugging Face.
+  При первом запуске модель (~1,5 ГБ) скачивается с Hugging Face. На Mac M1+: `uv tool install gigaam-multilingual-mlx`, затем `--engine gigaam`.
 - **After Effects**: `plugins/after-effects/Kyrgyz_Subtitles.jsx` → в `Scripts/ScriptUI Panels`, затем Window → Kyrgyz_Subtitles.
 - **DaVinci Resolve**: `plugins/davinci-resolve/Kyrgyz_Subtitles.py` → в `Fusion/Scripts/Utility`, в начале файла
   укажите `SKILL_DIR`, запуск: Workspace → Scripts.
@@ -16,19 +16,30 @@
 ## Насколько хорошо распознаёт (проверено на корпусе)
 | тест | результат |
 |---|---|
-| словоформ в словаре | 126 502 (+ 13 024 основы) |
-| редкие реальные словоформы, которых нет в словаре, распознаны разбором по суффиксам | ~62% (остальное в основном имена, русские слова и слипшиеся опечатки) |
-| слова без ө/ү/ң (типичная ошибка ASR) помечены как ошибка | 96% |
-| из них первым предложен правильный вариант | 90% |
-| автоисправление выбирает правильное слово / ошибается | 77% / 2,5% |
+| основ / словоформ / слов из орфографического словаря | 66 718 / 220 713 / 83 006 |
+| редкие реальные словоформы, которых нет в словаре | ~66% распознаны (остальное в основном опечатки корпуса, слипшиеся слова, имена) |
+| слова без ө/ү/ң (типичная ошибка ASR) помечены | 96% |
+| из них первым предложен правильный вариант | 91% |
+| автоисправление выбирает правильное слово / ошибается | 79,5% / 2,1% |
 | ложные правки правильных частотных слов | 0,4% |
+| всё выученное на ваших правках (`learn.py`) | исправляется автоматически |
 
-100% без контекста невозможно: пары вроде *уй/үй*, *кун/күн* обе правильные, выбор зависит от смысла.
-Поэтому скрипт помечает такие места (`!`), а решение принимает Claude или человек.
+100% без контекста невозможно: пары вроде *уй/үй*, *кун/күн* обе правильные. Скрипт помечает такие места (`!`),
+решение принимает Claude или человек, а `learn.py` запоминает это решение.
+
+## Обучение
+`learn.py compare ролик.asr.srt ролик_final.srt` после каждого ролика, `learn.py word/fix` для правок из чата,
+`learn.py dataset` + `finetune.py` для дообучения модели речи на вашем голосе. Выученное лежит в `data/learned/`.
 
 ## Источники данных
-- `data/lexicon.tsv`: основы из [apertium-kir](https://github.com/apertium/apertium-kir), лицензия GPL-3.0.
-- `data/wordforms.tsv`: частотный список из [kyrgyz-nlp/text-analytics-kyrgyz-keyboard](https://github.com/kyrgyz-nlp/text-analytics-kyrgyz-keyboard)
-  (`word_freq.tsv`, коммит 5cb1841). В репозитории нет файла лицензии, поэтому перед публичным распространением уточните условия у автора.
-- Модель речи: [Meta MMS](https://huggingface.co/facebook/mms-1b-all), лицензия CC-BY-NC 4.0 (некоммерческая;
-  для коммерческих роликов используйте другую модель через `--model` или облачный сервис).
+| файл | источник | лицензия |
+|---|---|---|
+| основы | [apertium-kir](https://github.com/apertium/apertium-kir) | GPL-3.0 |
+| орфографический словарь Карасаева, толковый словарь (1969), основы с частями речи, словоформы | [MasterAlish/kyrgyz_tili](https://github.com/MasterAlish/kyrgyz_tili) | GPL-3.0 |
+| частоты словоформ | [kyrgyz-nlp/text-analytics-kyrgyz-keyboard](https://github.com/kyrgyz-nlp/text-analytics-kyrgyz-keyboard) | не указана, уточнить у автора перед публичным распространением |
+| тексты новостей | [Akyl-AI/KyrgyzNER](https://github.com/Akyl-AI/KyrgyzNER) | MIT |
+| спряжения 100 глаголов | [unimorph/kir](https://github.com/unimorph/kir) | см. репозиторий |
+| предложения | Mozilla Common Voice (sentence-collector, ky) | CC0 |
+
+Модели речи: kyrgyz-whisper-medium и AkylAI-STT-small (Apache-2.0), GigaAM-Multilingual MLX (MIT), Meta MMS (CC-BY-NC 4.0).
+Список других кыргызских ресурсов: [awesome-kyrgyz-nlp](https://github.com/alexeyev/awesome-kyrgyz-nlp).

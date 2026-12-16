@@ -58,34 +58,61 @@ def normalize_chars(text: str) -> str:
 
 
 # ---------------------------------------------------------------- словари
+LEARNED = DATA / "learned"
+
+
+def _tsv(path: Path):
+    if not path.exists():
+        return
+    for line in path.read_text(encoding="utf8").splitlines():
+        if line.strip() and not line.startswith("#"):
+            yield [x.strip() for x in line.split("\t")]
+
+
 @lru_cache(maxsize=None)
 def wordforms() -> dict:
     out = {}
-    for line in (DATA / "wordforms.tsv").read_text(encoding="utf8").splitlines():
-        if line and not line.startswith("#"):
-            w, _, c = line.partition("\t")
-            out[w] = int(c or 1)
+    for parts in _tsv(DATA / "wordforms.tsv"):
+        out[parts[0]] = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 1
     for p in sorted(DATA.glob("extra_words*.tsv")):
-        for line in p.read_text(encoding="utf8").splitlines():
-            if line and not line.startswith("#"):
-                w = line.split("\t")[0].strip().lower()
-                out[w] = max(out.get(w, 0), 50)
+        for parts in _tsv(p):
+            w = parts[0].lower()
+            out[w] = max(out.get(w, 0), 50)
+    # выученное: каждое подтверждённое слово весит как 20 употреблений в корпусе
+    for parts in _tsv(LEARNED / "words.tsv"):
+        n = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 1
+        out[parts[0]] = max(out.get(parts[0], 0), 30) + 20 * n
+    for parts in _tsv(LEARNED / "fixes.tsv"):  # правильный вариант исправления — тоже известное слово
+        for w in parts[1].lower().split():
+            out[w] = max(out.get(w, 0), 30)
     return out
 
 
 @lru_cache(maxsize=None)
 def lexicon() -> dict:
     out = {}
-    for line in (DATA / "lexicon.tsv").read_text(encoding="utf8").splitlines():
-        if line and not line.startswith("#"):
-            w, _, pos = line.partition("\t")
-            out[w.lower()] = pos
-    for p in sorted(DATA.glob("extra_words*.tsv")):
-        for line in p.read_text(encoding="utf8").splitlines():
-            if line and not line.startswith("#"):
-                parts = line.split("\t")
-                out[parts[0].strip().lower()] = parts[1].strip() if len(parts) > 1 else "X"
+    for parts in _tsv(DATA / "lexicon.tsv"):
+        out[parts[0].lower()] = parts[1] if len(parts) > 1 else "X"
+    for p in sorted(DATA.glob("extra_words*.tsv")) + [LEARNED / "stems.tsv"]:
+        for parts in _tsv(p):
+            out[parts[0].lower()] = parts[1] if len(parts) > 1 else "X"
     return out
+
+
+@lru_cache(maxsize=None)
+def learned_fixes() -> dict:
+    """{неправильно: (правильно, сколько раз пользователь так исправил)}"""
+    out = {}
+    for parts in _tsv(LEARNED / "fixes.tsv"):
+        if len(parts) >= 2:
+            out[parts[0].lower()] = (parts[1], int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 1)
+    return out
+
+
+def reload() -> None:
+    """Перечитать словари после обучения."""
+    for f in (wordforms, lexicon, learned_fixes, analyze):
+        f.cache_clear()
 
 
 def is_stem(s: str) -> bool:
@@ -308,10 +335,9 @@ TOKEN_RE = re.compile(r"[А-Яа-яЁёҢңӨөҮү]+(?:-[А-Яа-яЁёҢңӨө
 
 def _cand_score(c: str) -> int:
     wf = wordforms()
-    if c in wf:
-        return 10 * wf[c]
     r = analyze(c)
-    return wf.get(r[0], 3) if r else 0
+    by_stem = wf.get(r[0], 3) if r else 0      # частота основы (жүрөгү 302 > журок 21)
+    return max(10 * wf.get(c, 0), by_stem)
 
 
 def word_status(word: str):
@@ -322,6 +348,12 @@ def word_status(word: str):
     lw = word.lower()
     wf = wordforms()
     own = wf.get(lw, 0)
+    lf = learned_fixes().get(lw)
+    if lf:
+        right, n = lf
+        known = is_known(word)
+        # неизвестное слово — исправляем сразу; существующее (уй/үй) — после 2 одинаковых правок
+        return ("suspect" if known else "unknown"), [_match_case(word, right)], (not known or n >= 2)
     if not is_known(word):
         sugg = suggest(word)
         conf = [c for c in _confusion_variants(lw, 2) if c in wf or analyze(c)]
@@ -367,6 +399,13 @@ def fix_text(text: str, auto: bool = True, custom: dict | None = None):
     text = normalize_chars(text)
     changes = []
     custom = custom or {}
+    if auto:  # выученные фразы: «ремонт тоо» -> «ремонттоо»
+        for wrong, (right, _) in learned_fixes().items():
+            if " " in wrong:
+                pat = re.compile(r"(?<![\w-])" + re.escape(wrong).replace(r"\ ", r"\s+") + r"(?![\w-])", re.I)
+                text, n = pat.subn(right, text)
+                if n:
+                    changes.append((wrong, right, "выучено"))
 
     def repl(m: re.Match) -> str:
         w = m.group(0)
@@ -379,7 +418,9 @@ def fix_text(text: str, auto: bool = True, custom: dict | None = None):
             return w
         st, sugg, sure = word_status(w)
         if st != "ok" and sure and sugg:
-            changes.append((w, sugg[0], "путаница букв" if st == "unknown" else "редкое написание"))
+            why = ("выучено" if lw in learned_fixes() else
+                   "путаница букв" if st == "unknown" else "редкое написание")
+            changes.append((w, sugg[0], why))
             return sugg[0]
         return w
 
@@ -450,7 +491,7 @@ def main(argv=None) -> int:
         return 0
 
     if args.cmd == "fix":
-        src = Path(args.file).read_text(encoding="utf8-sig")
+        src = Path(args.file).read_text(encoding="utf-8-sig")
         fixed, changes = fix_text(src, auto=not args.no_auto, custom=load_custom(args.custom))
         for old, new, why in changes:
             print(f"  {old} -> {new}   ({why})", file=sys.stderr)
