@@ -64,7 +64,12 @@ LEARNED = DATA / "learned"
 def _tsv(path: Path):
     if not path.exists():
         return
-    for line in path.read_text(encoding="utf8").splitlines():
+    if path.suffix == ".gz":
+        import gzip
+        text = gzip.open(path, "rt", encoding="utf8").read()
+    else:
+        text = path.read_text(encoding="utf8")
+    for line in text.splitlines():
         if line.strip() and not line.startswith("#"):
             yield [x.strip() for x in line.split("\t")]
 
@@ -72,7 +77,8 @@ def _tsv(path: Path):
 @lru_cache(maxsize=None)
 def wordforms() -> dict:
     out = {}
-    for parts in _tsv(DATA / "wordforms.tsv"):
+    wf_path = DATA / "wordforms.tsv.gz"
+    for parts in _tsv(wf_path if wf_path.exists() else DATA / "wordforms.tsv"):
         out[parts[0]] = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 1
     for p in sorted(DATA.glob("extra_words*.tsv")):
         for parts in _tsv(p):
@@ -109,9 +115,31 @@ def learned_fixes() -> dict:
     return out
 
 
+@lru_cache(maxsize=None)
+def ortho() -> frozenset:
+    """Слова, подтверждённые словарями или выученные: им доверяем больше, чем веб-частотам."""
+    out = set(lexicon())
+    p = DATA / "orthography.txt"
+    if p.exists():
+        out.update(x.strip() for x in p.read_text(encoding="utf8").splitlines() if x and not x.startswith("#"))
+    for parts in _tsv(LEARNED / "words.tsv"):
+        out.add(parts[0].lower())
+    return frozenset(out)
+
+
+@lru_cache(maxsize=None)
+def context() -> dict:
+    """{"слово1 слово2": сколько раз рядом} — только для путаемых слов (уй/үй, кун/күн)."""
+    out = {}
+    for parts in _tsv(DATA / "context.tsv.gz"):
+        if len(parts) > 1 and parts[1].isdigit():
+            out[parts[0]] = int(parts[1])
+    return out
+
+
 def reload() -> None:
     """Перечитать словари после обучения."""
-    for f in (wordforms, lexicon, learned_fixes, analyze):
+    for f in (wordforms, lexicon, learned_fixes, analyze, ortho, analyze_strict, context):
         f.cache_clear()
 
 
@@ -237,6 +265,42 @@ def analyze(word: str):
     return None
 
 
+@lru_cache(maxsize=200_000)
+def analyze_strict(word: str):
+    """Как analyze, но основа — только из словарей (не из веб-частот, где бывают опечатки)."""
+    w = word.lower()
+    ok = ortho()
+    if w in ok:
+        return (w, [])
+    for i in range(len(w) - 1, max(1, len(w) * 2 // 5 - 1), -1):
+        surface, rest = w[:i], w[i:]
+        for stem in _stem_variants(surface, rest[0] in VOWELS):
+            if stem in ok:
+                chain = _parse_suffixes(rest, surface, 0)
+                if chain is not None:
+                    return (stem, chain)
+    return None
+
+
+def trust_level(word: str) -> int:
+    """2 — слово есть в словаре, 1 — собрано из словарной основы и суффиксов, 0 — не подтверждено."""
+    w = word.lower()
+    if w in ortho():
+        return 2
+    r = analyze_strict(w)
+    if r and len(r[0]) >= max(3, len(w) // 2):
+        return 1
+    return 0
+
+
+def trusted(word: str) -> bool:
+    """Слово есть в словарях или правильно собрано из словарной основы и суффиксов."""
+    w = word.lower()
+    if "-" in w:
+        return all(trusted(x) for x in w.split("-") if x)
+    return analyze_strict(w) is not None
+
+
 def is_known(word: str) -> bool:
     w = word.lower().strip("-")
     if not w:
@@ -258,6 +322,15 @@ for x, y in CONFUSIONS:
 
 def _score(w: str) -> int:
     return wordforms().get(w, 0) + (5 if analyze(w) else 0)
+
+
+ASR_PAIRS = {"о": "ө", "ө": "о", "у": "ү", "ү": "у", "н": "ң", "ң": "н", "ы": "и", "и": "ы", "е": "э", "э": "е"}
+VOWEL_PAIRS = {"о": "ө", "ө": "о", "у": "ү", "ү": "у", "н": "ң", "ң": "н"}
+
+
+def _only_pairs(a: str, b: str, pairs: dict) -> bool:
+    """Отличаются ли слова только заменами из pairs (о/ө, у/ү, н/ң ...)."""
+    return len(a) == len(b) and all(x == y or pairs.get(x) == y for x, y in zip(a, b))
 
 
 def _confusion_variants(w: str, max_changes: int = 2):
@@ -368,34 +441,135 @@ def word_status(word: str):
             sure = sa >= 3 * max(1, sb) or (sa == sb and dist(conf[0]) < dist(conf[1]))
         if conf:
             sugg = [_match_case(word, conf[0])] + [x for x in sugg if x.lower() != conf[0]]
+            pairs = VOWEL_PAIRS if word[:1].isupper() else ASR_PAIRS
+            sure = sure and _only_pairs(lw, conf[0], pairs)
         return "unknown", sugg[:5], sure
     if "-" in lw or own > 3000:
         return "ok", [], False
-    better = [(c, wf[c]) for c in _confusion_variants(lw, 2) if wf.get(c, 0) >= 20 * max(own, 1)]
-    if better:
-        better.sort(key=lambda x: -x[1])
-        sure = own <= 10 and better[0][1] >= 50 * max(own, 1)
-        return "suspect", [_match_case(word, c) for c, _ in better[:3]], sure
-    return "ok", [], False
+    lv = trust_level(lw)
+    # во сколько раз вариант должен быть частотнее, чтобы слово стало подозрительным / исправлялось само
+    flag_ratio, auto_ratio = {0: (3, 10), 1: (10, 30), 2: (20, 50)}[lv]
+    better = []
+    for c in _confusion_variants(lw, 2):
+        fc = wf.get(c, 0)
+        if fc >= flag_ratio * max(own, 1) and trust_level(c) >= max(1, lv):
+            better.append((c, fc))
+    if not better:
+        return "ok", [], False
+    better.sort(key=lambda x: (-trust_level(x[0]), -x[1]))
+    best, fb = better[0]
+    sure = (fb >= auto_ratio * max(own, 1) and _only_pairs(lw, best, ASR_PAIRS)
+            and not (word[:1].isupper() and not _only_pairs(lw, best, VOWEL_PAIRS)))
+    # -н / -ң в окончании у двух правильных форм — это грамматика (его/твой), не опечатка
+    diff = [i for i, (x, y) in enumerate(zip(lw, best)) if x != y]
+    if lv >= 1 and diff and min(diff) >= len(lw) - 3 and trust_level(best) >= 1:
+        sure = False
+    return "suspect", [_match_case(word, c) for c, _ in better[:3]], sure
+
+
+# ---------------------------------------------------------------- контекст
+_SENT_BREAK = re.compile(r"[.!?…;:\n]")
+
+
+def _ctx_candidates(lw: str) -> list:
+    wf = wordforms()
+    cands = {lw}
+    for c in _confusion_variants(lw, 2):
+        if wf.get(c, 0) >= 5 and _only_pairs(lw, c, VOWEL_PAIRS):
+            cands.add(c)
+    return list(cands)
+
+
+def choose_in_context(lw: str, prev: str | None, nxt: str | None):
+    """Выбирает между путаемыми вариантами по соседним словам.
+
+    Возвращает (лучший, перевес, есть_ли_свидетельство_контекста)."""
+    cands = _ctx_candidates(lw)
+    if len(cands) < 2 or (prev is None and nxt is None):
+        return lw, 0.0, False
+    import math
+    wf, bi = wordforms(), context()
+    n_total = 5e7
+    beta = 50.0
+
+    def p_ctx(c, x, left):
+        if x is None:
+            return 1.0
+        pair = f"{x} {c}" if left else f"{c} {x}"
+        u = (wf.get(x, 0) + 1) / n_total
+        return (bi.get(pair, 0) + beta * u) / (wf.get(c, 0) + beta)
+
+    def score(c):
+        return math.log(wf.get(c, 0) + 1) + math.log(p_ctx(c, prev, True)) + math.log(p_ctx(c, nxt, False))
+
+    def evidence(c):
+        return bi.get(f"{prev} {c}", 0) + bi.get(f"{c} {nxt}", 0)
+
+    best = max(cands, key=score)
+    return best, score(best) - score(lw), evidence(best) > 0
+
+
+def _tokens_with_neighbors(text: str):
+    toks = list(TOKEN_RE.finditer(text))
+    for i, m in enumerate(toks):
+        prev = nxt = None
+        if i > 0 and not _SENT_BREAK.search(text[toks[i - 1].end():m.start()]):
+            prev = toks[i - 1].group(0).lower()
+        if i + 1 < len(toks) and not _SENT_BREAK.search(text[m.end():toks[i + 1].start()]):
+            nxt = toks[i + 1].group(0).lower()
+        yield m, prev, nxt
+
+
+def judge(word: str, prev: str | None, nxt: str | None):
+    """word_status + контекст: (статус, варианты, автоисправлять, причина)."""
+    lw = word.lower()
+    st, sugg, sure = word_status(word)
+    if lw in learned_fixes():
+        return st, sugg, sure, "выучено"
+    if st == "unknown":
+        return st, sugg, sure, "путаница букв"
+    bi = context()
+    best, margin, ev = choose_in_context(lw, prev, nxt)
+    ev_own = bi.get(f"{prev} {lw}", 0) + bi.get(f"{lw} {nxt}", 0)
+    ev_best = bi.get(f"{prev} {best}", 0) + bi.get(f"{best} {nxt}", 0)
+    if best != lw and margin > 0 and ev_best > 0:
+        b = _match_case(word, best)
+        lv = trust_level(lw)
+        need = {0: 1.0, 1: 2.0, 2: 4.0}[lv]
+        name = word[:1].isupper() and prev is not None  # имя в середине фразы не трогаем
+        short = len(lw) <= 2 and lv >= 1  # «эң/эн», «да/та» — без явного контекста не трогаем
+        if margin >= need and ev_best >= 2 and ev_best >= 10 * ev_own and not name and not short:
+            return "suspect", [b] + [x for x in sugg if x != b], True, "по контексту"
+        if margin >= 1.0:
+            return "suspect", [b] + [x for x in sugg if x != b], False, "по контексту"
+    if st == "suspect":
+        if ev_own > 0 and best == lw and trust_level(lw) == 2:
+            # соседние слова подтверждают исходное слово (уй саап — корова) — не трогаем
+            return "ok", [], False, ""
+        if sure and ev_best == 0 and (prev is not None or nxt is not None) and trust_level(lw) == 2:
+            sure = False  # настоящее слово без подтверждения контекстом — только пометка
+        return st, sugg, sure, "редкое написание"
+    return "ok", [], False, ""
 
 
 def check_text(text: str):
-    """[(слово, статус, [варианты])] для неизвестных и подозрительных слов."""
+    """[(слово, статус, [варианты])] для неизвестных и подозрительных слов (с учётом контекста)."""
     text = normalize_chars(text)
     out, seen = [], set()
-    for m in TOKEN_RE.finditer(text):
+    for m, prev, nxt in _tokens_with_neighbors(text):
         w = m.group(0)
-        if w.lower() in seen:
+        key = (w.lower(), prev, nxt)
+        if key in seen:
             continue
-        seen.add(w.lower())
-        st, sugg, _ = word_status(w)
+        seen.add(key)
+        st, sugg, _, _ = judge(w, prev, nxt)
         if st != "ok":
             out.append((w, st, sugg))
     return out
 
 
 def fix_text(text: str, auto: bool = True, custom: dict | None = None):
-    """Нормализует буквы и, если auto, применяет только уверенные исправления."""
+    """Нормализует буквы и, если auto, применяет только уверенные исправления (с учётом контекста)."""
     text = normalize_chars(text)
     changes = []
     custom = custom or {}
@@ -406,25 +580,23 @@ def fix_text(text: str, auto: bool = True, custom: dict | None = None):
                 text, n = pat.subn(right, text)
                 if n:
                     changes.append((wrong, right, "выучено"))
-
-    def repl(m: re.Match) -> str:
+    pieces, last = [], 0
+    for m, prev, nxt in _tokens_with_neighbors(text):
         w = m.group(0)
-        lw = w.lower()
-        if lw in custom:
-            new = _match_case(w, custom[lw])
+        new = w
+        if w.lower() in custom:
+            new = _match_case(w, custom[w.lower()])
             changes.append((w, new, "словарь пользователя"))
-            return new
-        if not auto:
-            return w
-        st, sugg, sure = word_status(w)
-        if st != "ok" and sure and sugg:
-            why = ("выучено" if lw in learned_fixes() else
-                   "путаница букв" if st == "unknown" else "редкое написание")
-            changes.append((w, sugg[0], why))
-            return sugg[0]
-        return w
-
-    return TOKEN_RE.sub(repl, text), changes
+        elif auto:
+            st, sugg, sure, why = judge(w, prev, nxt)
+            if st != "ok" and sure and sugg:
+                new = sugg[0]
+                changes.append((w, new, why))
+        pieces.append(text[last:m.start()])
+        pieces.append(new)
+        last = m.end()
+    pieces.append(text[last:])
+    return "".join(pieces), changes
 
 
 def load_custom(path: str | None) -> dict:
