@@ -48,6 +48,7 @@ html,body{margin:0;height:100%;overflow:hidden;background:#1b2030;color:var(--in
 #gas.on{background:rgba(80,230,120,.45)}
 #brk{height:clamp(84px,22vw,116px);border-color:rgba(255,80,70,.7)}
 #brk.on{background:rgba(255,80,70,.45)}
+#hbk{width:clamp(56px,14vw,70px);height:clamp(56px,14vw,70px);align-self:flex-start;border-color:rgba(255,210,63,.7)}#hbk.on{background:rgba(255,210,63,.45)}#hbk span{font-size:10px;bottom:4px}
 .tb span{font:700 12px "Exo 2",sans-serif;position:absolute;bottom:8px;opacity:.85}
 .tb{position:relative}
 /* overlays */
@@ -98,6 +99,7 @@ html,body{margin:0;height:100%;overflow:hidden;background:#1b2030;color:var(--in
     <div class="tb" id="tr1" aria-label="Вправо"><svg viewBox="0 0 24 24"><path d="M9 4l9 8-9 8z"/></svg></div>
   </div>
   <div class="grp">
+    <div class="tb" id="hbk" aria-label="Ручник"><svg viewBox="0 0 24 24"><path d="M12 3v12M7 15h10l-2 6H9z"/></svg><span>ДРИФТ</span></div>
     <div class="tb pedal" id="brk" aria-label="Тормоз"><svg viewBox="0 0 24 24"><rect x="5" y="9" width="14" height="6" rx="2"/></svg><span>ТОРМОЗ</span></div>
     <div class="tb pedal" id="gas" aria-label="Газ"><svg viewBox="0 0 24 24"><path d="M12 4l7 9h-4v7H9v-7H5z"/></svg><span>ГАЗ</span></div>
   </div>
@@ -117,7 +119,7 @@ html,body{margin:0;height:100%;overflow:hidden;background:#1b2030;color:var(--in
     <kbd>◀ ▶</kbd><span>руль — левый большой палец</span>
     <kbd>ГАЗ</kbd><span>правый большой палец</span>
     <kbd>ТОРМОЗ</kbd><span>держи на месте — задний ход</span>
-    <kbd>ГАЗ+ТОРМОЗ</kbd><span>вместе — ручник для заноса</span>
+    <kbd>ДРИФТ</kbd><span>ручник — для заноса</span>
   </div>
   <button class="btn" id="bstart">Старт</button>
 </div></div>
@@ -416,7 +418,7 @@ function makeCar(color) {
 }
 
 /* ---------- physics ---------- */
-const M = 1250, IZ = 1900, A = 1.38, B = 1.32, G = 9.81, CF = 72000, CR = 80000;
+const M = 1250, IZ = 1900, A = 1.38, B = 1.32, G = 9.81, CF = 72000, CR = 105000;
 const ENGINE = 10500, VMAX = 74, DRAG = .43, BRAKE = 15000;
 const GEARS = [0, 15, 25, 35, 46, 57, 72];
 const CIRC = [-1.35, 0, 1.35], CR_R = 1.0;
@@ -439,7 +441,7 @@ class Car {
     this.stuck = 0; this.lane = lane; this.laneT = lane;
     this.skid = [null, null];
   }
-  steerMax() { const v = Math.hypot(this.vx, this.vz); return .58 / (1 + v * v / 650); }
+  steerMax() { const v = Math.hypot(this.vx, this.vz); return Math.min(.58, 2.7 * 14 / Math.max(v * v, 1) + .07); }
   step(dt) {
     const sh = Math.sin(this.h), ch = Math.cos(this.h);
     const fx = sh, fz = ch, rx = ch, rz = -sh;
@@ -447,7 +449,7 @@ class Car {
     const vF = vx * fx + vz * fz;
     const mu = this.offroad ? .72 : 1.25;
     const v0 = Math.hypot(vx, vz), aero = .45 * v0 * v0;
-    const Nf = M * G * .48 - this.ax * M * .06 + aero, Nr = M * G * .52 + this.ax * M * .06 + aero;
+    const Nf = M * G * .48 - this.ax * M * .03 + aero, Nr = M * G * .52 + this.ax * M * .03 + aero;
     const d = this.steer, cd = Math.cos(d), sd = Math.sin(d);
     const wfx = fx * cd + rx * sd, wfz = fz * cd + rz * sd;
     const nfx = rx * cd - fx * sd, nfz = rz * cd - fz * sd;
@@ -471,7 +473,7 @@ class Car {
     }
     if (this.hb) brake += 3500;
     if (brake) brake = Math.min(brake, Math.abs(vF) * M / dt) * Math.sign(vF);
-    const rMax = mu * Nr * (this.hb ? .42 : 1);
+    const rMax = mu * Nr * (this.hb ? .42 : 1.15);
     let Fr = -CR * slipR;
     // lateral grip first, traction control trims drive to what is left of the friction circle
     let spinning = 0;
@@ -486,6 +488,7 @@ class Car {
     const tq = A * Ff * cd - B * Fr;
     vx += Fx / M * dt; vz += Fz / M * dt;
     w += tq / IZ * dt;
+    if (!this.hb && v0 > 3) { const wMax = mu * G * 1.1 / v0 + .15, ex = Math.abs(w) - wMax; if (ex > 0) w -= Math.sign(w) * ex * Math.min(1, 10 * dt); }
     if (v < .6 && !this.thr && !this.brk) { vx *= .9; vz *= .9; w *= .85; }
     this.ax = (Fx * fx + Fz * fz) / M; this.al = (Fx * rx + Fz * rz) / M;
     this.vx = vx; this.vz = vz; this.w = w;
@@ -668,7 +671,7 @@ const LAPS = 2;
 
 /* ---------- input ---------- */
 const keys = {};
-const tin = { l: 0, r: 0, g: 0, b: 0 };
+const tin = { l: 0, r: 0, g: 0, b: 0, h: 0 };
 addEventListener('keydown', e => {
   initAudio();
   keys[e.code] = true;
@@ -687,18 +690,18 @@ function bindTouch(id, key) {
   el.addEventListener('pointerdown', on); el.addEventListener('pointerup', off); el.addEventListener('pointercancel', off); el.addEventListener('lostpointercapture', off);
   el.addEventListener('contextmenu', e => e.preventDefault());
 }
-bindTouch('tl1', 'l'); bindTouch('tr1', 'r'); bindTouch('gas', 'g'); bindTouch('brk', 'b');
+bindTouch('tl1', 'l'); bindTouch('tr1', 'r'); bindTouch('gas', 'g'); bindTouch('brk', 'b'); bindTouch('hbk', 'h');
 addEventListener('pointerdown', initAudio, { capture: true });
 
 function readInput(dt) {
   const L = keys.ArrowLeft || keys.KeyA || tin.l, R = keys.ArrowRight || keys.KeyD || tin.r;
   const up = keys.ArrowUp || keys.KeyW || tin.g, dn = keys.ArrowDown || keys.KeyS || tin.b;
-  const hb = keys.Space || (tin.g && tin.b);
+  const hb = keys.Space || tin.h;
   const dir = (L ? 1 : 0) - (R ? 1 : 0); // left = +local x
   const p = player, target = dir * p.steerMax();
   const rate = (dir === 0 ? 4.2 : (Math.sign(target) !== Math.sign(p.steer) ? 5 : (isTouch ? 2.3 : 2.8)));
   const dd = target - p.steer; p.steer += clamp(dd, -rate * dt, rate * dt);
-  p.thr = hb && tin.g ? 0 : (up ? 1 : 0); p.brk = hb && tin.b ? 0 : (dn ? 1 : 0); p.hb = hb ? 1 : 0;
+  p.thr = up && !dn ? 1 : 0; p.brk = dn ? 1 : 0; p.hb = hb ? 1 : 0;
 }
 
 /* ---------- AI ---------- */
